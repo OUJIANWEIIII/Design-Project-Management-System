@@ -226,6 +226,8 @@ node scripts/migrate-rounds.mjs
 
 仅在旧版本数据库缺少轮次相关字段时使用 `migrate-rounds.mjs`。
 
+已有数据库升级到支持预研项目的版本时，先备份数据库，再运行 `node scripts/add-project-research-flag.mjs`。该命令只补充预研标记，可重复执行，不需要重置数据库。停止本地服务后运行 `npm run prisma:generate`，再重新启动。
+
 ## 8. 常用命令
 
 ```bash

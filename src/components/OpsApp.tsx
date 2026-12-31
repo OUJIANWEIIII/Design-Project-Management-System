@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { divisionLabels, reminderStatusLabels, reminderTypeLabels, requestTypeLabels, statusLabels, weekdays } from "@/lib/labels";
 import { formatDate, toISODate } from "@/lib/format";
+import { proposalQuarters } from "@/lib/proposal-periods";
 import { countWorkdaysBetween, levelRules, startOfWeek, weekDates } from "@/lib/schedule";
 import { getWeeklyProjectItemsForDate, weeklyStageLabel } from "@/lib/weekly";
 
@@ -87,6 +88,7 @@ function normalizedPatentStatus(patent: ProjectPatent | null): keyof typeof pate
 }
 
 type Project = {
+  isPreResearch: boolean;
   id: string;
   name: string;
   level: "A" | "B" | "C" | "D";
@@ -147,6 +149,7 @@ function manualTaskKey(designerId: string, date: string) {
 }
 
 const emptyForm = {
+  isPreResearch: false,
   name: "",
   level: "C",
   division: "REFRIGERATION",
@@ -170,11 +173,26 @@ export default function OpsApp() {
   const [selectedProjectId, setSelectedProjectId] = useState("");
   const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
   const [quickFilter, setQuickFilter] = useState("全部");
+  const [projectsYear, setProjectsYear] = useState<number | null>(null);
+  const [proposalsYear, setProposalsYear] = useState<number | null>(null);
   const [weekStart, setWeekStart] = useState(currentWeekStart());
 
   async function refresh() {
     const response = await fetch("/api/bootstrap", { cache: "no-store" });
     const json = (await response.json()) as Bootstrap;
+    const editedId = route === "form" ? editingProjectId : route === "detail" ? selectedProjectId : null;
+    const before = data?.projects.find((project) => project.id === editedId);
+    const after = json.projects.find((project) => project.id === editedId);
+    if (before && before.status !== "COMPLETED" && after?.status === "COMPLETED") {
+      const start = getProjectStatsDate(after);
+      const quarters = proposalQuarters(after, start);
+      setProjectsYear(start.getFullYear());
+      setProposalsYear((previous) => {
+        const year = previous ?? new Date().getFullYear();
+        return [...quarters].some((q) => Math.floor(q / 4) === year) ? year : start.getFullYear();
+      });
+      setQuickFilter((previous) => previous === "已完成" ? previous : "全部");
+    }
     setData(json);
     if (!selectedProjectId && json.projects[0]) setSelectedProjectId(json.projects[0].id);
   }
@@ -222,12 +240,12 @@ export default function OpsApp() {
             <span>延期 <b>{delayedCount}</b></span>
           </div>
         </header>
-        {route === "projects" && <ProjectsPage data={data} quickFilter={quickFilter} setQuickFilter={setQuickFilter} openProject={openProject} editProject={editProject} newProject={newProject} refresh={refresh} />}
+        {route === "projects" && <ProjectsPage data={data} year={projectsYear} setSelectedYear={setProjectsYear} quickFilter={quickFilter} setQuickFilter={setQuickFilter} openProject={openProject} editProject={editProject} newProject={newProject} refresh={refresh} />}
         {route === "week" && <WeekPage data={data} weekStart={weekStart} setWeekStart={setWeekStart} openProject={openProject} />}
         {route === "reminders" && <RemindersPage data={data} refresh={refresh} />}
         {route === "settings" && <SettingsPage data={data} refresh={refresh} />}
         {route === "stats" && <StatsPage data={data} openProject={openProject} />}
-        {route === "proposalStats" && <ProposalStatsPage data={data} openProject={openProject} refresh={refresh} />}
+        {route === "proposalStats" && <ProposalStatsPage data={data} year={proposalsYear} setSelectedYear={setProposalsYear} openProject={openProject} refresh={refresh} />}
         {route === "patents" && <PatentsPage data={data} openProject={openProject} refresh={refresh} />}
         {route === "form" && <ProjectForm data={data} project={editingProjectId ? data.projects.find((item) => item.id === editingProjectId) : undefined} refresh={refresh} openProject={openProject} />}
         {route === "detail" && selectedProject && <ProjectDetail data={data} project={selectedProject} refresh={refresh} />}
@@ -384,7 +402,7 @@ function StatsOverviewDashboard({ selectedYear, selectedQuarter, setSelectedQuar
   levelRows: { key: Project["level"]; label: string; projects: Project[] }[];
 }) {
   const statusTotal = Math.max(1, total);
-  const statusRows = statusItems.filter(([label]) => !["全部", "本周交付"].includes(label));
+  const statusRows = statusItems.filter(([label, count]) => !["全部", "本周交付"].includes(label) && (label !== "待反馈" || count > 0));
   return (
     <div className="overview-dashboard">
       <div className="panel-title"><span>PROJECT DASHBOARD</span><b>{total}</b></div>
@@ -435,15 +453,60 @@ function StatsBarList({ title, rows, openProject }: { title: string; rows: { lab
   return <div><div className="panel-title"><span>{title}</span><b>{rows.reduce((sum, row) => sum + row.value, 0)}</b></div><div className="data-bar-list">{rows.map((row) => <article key={row.label}><div className="data-bar-head"><strong>{row.label}</strong><b>{String(row.value).padStart(2, "0")}</b></div><i><em style={{ width: `${Math.max(4, (row.value / row.max) * 100)}%` }} /></i><div className="data-project-links">{row.projects.slice(0, 8).map((project) => <button type="button" key={project.id} onClick={() => openProject(project.id)}>[{project.level}] {project.name}</button>)}{row.projects.length > 8 && <span>+{row.projects.length - 8} MORE</span>}{row.projects.length === 0 && <span>暂无项目</span>}</div></article>)}</div></div>;
 }
 
-function ProposalStatsPage({ data, openProject, refresh }: { data: Bootstrap; openProject: (id: string) => void; refresh: () => Promise<void> }) {
-  const years = Array.from(new Set(data.projects.map((project) => getProjectStatsDate(project).getFullYear()))).sort((a, b) => b - a);
-  const [selectedYear, setSelectedYear] = useState(years[0] || new Date().getFullYear());
-  const [selectedQuarter, setSelectedQuarter] = useState<"ALL" | "Q1" | "Q2" | "Q3" | "Q4">("ALL");
-  const quarterIndex = selectedQuarter === "ALL" ? null : Number(selectedQuarter.slice(1));
-  const yearProjects = data.projects.filter((project) => getProjectStatsDate(project).getFullYear() === selectedYear);
+const projectColumns = ["事业部", "项目等级", "项目类型", "项目名称", "轮数", "需求方", "状态", "设计负责人", "设计师", "开始", "对齐", "交付"] as const;
+type ProjectColumn = typeof projectColumns[number];
+
+function columnValues(project: Project, column: ProjectColumn, designers: Designer[]): string[] {
+  switch (column) {
+    case "事业部": return [divisionLabels[project.division]];
+    case "项目等级": return [project.level];
+    case "项目类型": return [project.isPreResearch ? "预研项目" : "常规项目"];
+    case "项目名称": return [project.name];
+    case "轮数": return [`R${project.currentRoundIndex || 1}`];
+    case "需求方": return [requestTypeLabels[project.requestType]];
+    case "状态": return [statusLabels[project.status]];
+    case "设计负责人": return [nameOf(designers, project.designOwnerId)];
+    case "设计师": return project.designerIds.length ? project.designerIds.map((id) => nameOf(designers, id)) : ["未安排"];
+    case "开始": return [formatDate(project.startDate)];
+    case "对齐": return [formatDate(project.alignmentDate)];
+    case "交付": return [formatDate(project.deliveryDate)];
+  }
+}
+
+function useProjectColumnFilters(data: Bootstrap) {
+  const [column, setColumn] = useState<ProjectColumn>("事业部");
+  const [values, setValues] = useState<Partial<Record<ProjectColumn, string>>>({});
+  const keys = projectColumns.filter((key) => values[key]);
+  const projects = data.projects.filter((project) => keys.every((key) => columnValues(project, key, data.designers).includes(values[key]!)));
+  const options = Array.from(new Set(data.projects.flatMap((project) => columnValues(project, column, data.designers))))
+    .filter((value) => column !== "状态" || value !== statusLabels.WAITING_FEEDBACK)
+    .sort((a, b) => a.localeCompare(b, "zh-CN", { numeric: true }));
+  const controls = <section className="period-bar project-column-filters">
+    <label>筛选栏目 <select value={column} onChange={(e) => setColumn(e.target.value as ProjectColumn)}>{projectColumns.map((key) => <option key={key}>{key}</option>)}</select></label>
+    <select aria-label={column} value={values[column] || ""} onChange={(e) => setValues({ ...values, [column]: e.target.value })}><option value="">全部{column}</option>{options.map((value) => <option key={value}>{value}</option>)}</select>
+    {keys.map((key) => <button className="active" type="button" key={key} aria-label={`清除${key}筛选`} onClick={() => setValues({ ...values, [key]: "" })}>{key}：{values[key]} ×</button>)}
+  </section>;
+  return { projects, controls };
+}
+
+type ReportYearProps = { year: number | null; setSelectedYear: (year: number) => void };
+
+function ProposalStatsPage({ data, year, setSelectedYear, openProject, refresh }: ReportYearProps & { data: Bootstrap; openProject: (id: string) => void; refresh: () => Promise<void> }) {
+  const filters = useProjectColumnFilters(data);
+  const membership = new Map(data.projects.map((p) => [p.id, proposalQuarters(p, getProjectStatsDate(p))]));
+  const years = Array.from(new Set(Array.from(membership.values()).flatMap((quarters) => Array.from(quarters, (q) => Math.floor(q / 4))))).sort((a, b) => b - a);
+  const currentYear = new Date().getFullYear();
+  const selectedYear = year !== null && years.includes(year) ? year : years.includes(currentYear) ? currentYear : years[0] || currentYear;
+  const [selectedPeriod, setSelectedPeriod] = useState<"ALL" | "Q1" | "Q2" | "Q3" | "Q4" | number>("ALL");
+  const quarterOfYear = (quarter: number) => selectedYear * 4 + quarter - 1;
+  const yearProjects = filters.projects.filter((p) => [1, 2, 3, 4].some((q) => membership.get(p.id)!.has(quarterOfYear(q))));
   const scopedProjects = yearProjects.filter((project) => {
-    if (!quarterIndex) return true;
-    return Math.floor(getProjectStatsDate(project).getMonth() / 3) + 1 === quarterIndex;
+    if (selectedPeriod === "ALL") return true;
+    if (typeof selectedPeriod === "number") {
+      const date = getProjectStatsDate(project);
+      return date.getFullYear() === selectedYear && date.getMonth() + 1 === selectedPeriod;
+    }
+    return membership.get(project.id)!.has(quarterOfYear(Number(selectedPeriod.slice(1))));
   });
   const scopedProjectIds = new Set(scopedProjects.map((project) => project.id));
   const scoped = data.projects.flatMap((project) => project.proposals.map((proposal) => ({ project, proposal }))).filter(({ project }) => scopedProjectIds.has(project.id));
@@ -451,7 +514,7 @@ function ProposalStatsPage({ data, openProject, refresh }: { data: Bootstrap; op
   const designerIds = new Set(scopedProjects.flatMap((project) => project.designerIds));
   const quarterRows = (["Q1", "Q2", "Q3", "Q4"] as const).map((quarter) => {
     const index = Number(quarter.slice(1));
-    const projects = yearProjects.filter((project) => Math.floor(getProjectStatsDate(project).getMonth() / 3) + 1 === index);
+    const projects = yearProjects.filter((project) => membership.get(project.id)!.has(quarterOfYear(index)));
     const proposalCount = projects.reduce((sum, project) => sum + project.proposals.length, 0);
     return { quarter, value: projects.length, proposalCount };
   });
@@ -482,9 +545,16 @@ function ProposalStatsPage({ data, openProject, refresh }: { data: Bootstrap; op
     <>
       <section className="page-head"><div><span className="eyebrow">PROPOSALS ( STATS )</span><h1>方案统计</h1></div></section>
       <section className="period-bar proposal-period-bar">
-        <label>年度 <select value={selectedYear} onChange={(event) => setSelectedYear(Number(event.target.value))}>{years.length ? years.map((year) => <option key={year} value={year}>{year}</option>) : <option value={selectedYear}>{selectedYear}</option>}</select></label>
-        <div>{(["ALL", "Q1", "Q2", "Q3", "Q4"] as const).map((quarter) => <button key={quarter} type="button" className={selectedQuarter === quarter ? "active" : ""} onClick={() => setSelectedQuarter(quarter)}>{quarter === "ALL" ? "全年" : quarter}</button>)}</div>
+        <div>
+          <label>年度 <select value={selectedYear} onChange={(event) => setSelectedYear(Number(event.target.value))}>{years.length ? years.map((year) => <option key={year} value={year}>{year}</option>) : <option value={selectedYear}>{selectedYear}</option>}</select></label>
+          <label>月份 <select value={typeof selectedPeriod === "number" ? selectedPeriod : ""} onChange={(event) => setSelectedPeriod(event.target.value ? Number(event.target.value) : "ALL")}>
+            <option value="">不限</option>
+            {Array.from({ length: 12 }, (_, index) => index + 1).map((month) => <option key={month} value={month}>{month} 月</option>)}
+          </select></label>
+        </div>
+        <div>{(["ALL", "Q1", "Q2", "Q3", "Q4"] as const).map((quarter) => <button key={quarter} type="button" className={selectedPeriod === quarter ? "active" : ""} onClick={() => setSelectedPeriod(quarter)}>{quarter === "ALL" ? "全年" : quarter}</button>)}</div>
       </section>
+      {filters.controls}
       <section className="proposal-stats-page">
         <div className="proposal-stat-grid">
           <article><span>项目总数</span><strong>{scopedProjects.length}</strong></article>
@@ -495,7 +565,7 @@ function ProposalStatsPage({ data, openProject, refresh }: { data: Bootstrap; op
         <section className="proposal-insight-grid">
           <article className="panel proposal-dashboard">
             <div className="panel-title"><span>QUARTER PROJECTS</span><b>{selectedYear}</b></div>
-            <div className="proposal-quarter-chart">{quarterRows.map((row) => <button type="button" key={row.quarter} className={selectedQuarter === row.quarter ? "active" : ""} onClick={() => setSelectedQuarter(row.quarter)}><strong>{row.quarter}</strong><i><em style={{ height: `${Math.max(8, row.value / maxQuarterValue * 100)}%` }} /></i><span>{row.value} 个项目 · {row.proposalCount} 个方案</span></button>)}</div>
+            <div className="proposal-quarter-chart">{quarterRows.map((row) => <button type="button" key={row.quarter} className={selectedPeriod === row.quarter ? "active" : ""} onClick={() => setSelectedPeriod(row.quarter)}><strong>{row.quarter}</strong><i><em style={{ height: `${Math.max(8, row.value / maxQuarterValue * 100)}%` }} /></i><span>{row.value} 个项目 · {row.proposalCount} 个方案</span></button>)}</div>
           </article>
           <article className="panel proposal-designer-board">
             <div className="panel-title"><span>DESIGNER OUTPUT</span><b>{designerRows.length}</b></div>
@@ -514,6 +584,8 @@ function ProposalStatsPage({ data, openProject, refresh }: { data: Bootstrap; op
 function ProposalProjectCard({ data, project, proposals, openProject, refresh }: { data: Bootstrap; project: Project; proposals: ProjectProposal[]; openProject: (id: string) => void; refresh: () => Promise<void> }) {
   const rounds = (project.rounds.length ? [...project.rounds] : [{ roundIndex: project.currentRoundIndex || 1, designerIds: project.designerIds }] as Pick<ProjectRound, "roundIndex" | "designerIds">[]).sort((a, b) => b.roundIndex - a.roundIndex);
   const selectedProjectProposals = proposals.filter((proposal) => proposal.isSelected);
+  const [savingSelection, setSavingSelection] = useState(false);
+  const [selectionError, setSelectionError] = useState("");
 
   async function adjustDesignerProposalCount(roundIndex: number, designerId: string, nextCount: number) {
     const current = proposals
@@ -537,29 +609,35 @@ function ProposalProjectCard({ data, project, proposals, openProject, refresh }:
     await refresh();
   }
 
-  async function updateRoundSelected(roundProposals: ProjectProposal[], selectedId: string) {
-    await Promise.all(roundProposals.map((proposal) => {
-      const shouldSelect = proposal.id === selectedId;
-      if (proposal.isSelected === shouldSelect) return Promise.resolve();
-      return fetch(`/api/projects/${project.id}/proposals/${proposal.id}`, {
+  async function updateSelected(proposal: ProjectProposal, isSelected: boolean) {
+    setSavingSelection(true);
+    setSelectionError("");
+    try {
+      const response = await fetch(`/api/projects/${project.id}/proposals/${proposal.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ isSelected: shouldSelect })
+        body: JSON.stringify({ isSelected })
       });
-    }));
-    await refresh();
+      if (!response.ok) throw new Error();
+      await refresh();
+    } catch {
+      setSelectionError("未能确认中选状态，请刷新后重试。");
+    } finally {
+      setSavingSelection(false);
+    }
   }
 
   return (
     <article className={`proposal-project-card ${proposals.length ? "" : "empty-proposal-card"}`}>
       <div className="proposal-project-main">
         <button type="button" className="proposal-project-title" onClick={() => openProject(project.id)}>[{project.level}] {project.name}</button>
-        <div className="proposal-project-meta"><span>{divisionLabels[project.division]} / {requestTypeLabels[project.requestType]}</span><span>{statusLabels[project.status]}</span></div>
+        <div className="proposal-project-meta"><span>{divisionLabels[project.division]} / {requestTypeLabels[project.requestType]}</span><span>{statusLabels[project.status]}</span>{project.isPreResearch && <span>预研</span>}</div>
       </div>
       <div className="proposal-project-counts">
         <b>{proposals.length} 方案</b>
         {selectedProjectProposals.length ? <b>{selectedProjectProposals.length} 中选</b> : <span>未中选</span>}
       </div>
+      {selectionError && <span role="alert">{selectionError}</span>}
       <div className="proposal-round-matrix">
         {rounds.map((round) => {
           const roundProposals = proposals.filter((proposal) => proposal.roundIndex === round.roundIndex);
@@ -574,10 +652,10 @@ function ProposalProjectCard({ data, project, proposals, openProject, refresh }:
                   return <label key={`${project.id}-${round.roundIndex}-${designerId}`}><span>{nameOf(data.designers, designerId)}</span><input type="number" min={0} max={99} defaultValue={count} onBlur={(event) => adjustDesignerProposalCount(round.roundIndex, designerId, Number(event.target.value))} onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} /></label>;
                 }) : <span>暂无设计师</span>}
               </div>
-              <select value={selected[0]?.id || ""} disabled={!roundProposals.length} onChange={(event) => updateRoundSelected(roundProposals, event.target.value)}>
-                <option value="">未中选</option>
-                {roundProposals.map((proposal) => <option key={proposal.id} value={proposal.id}>{nameOf(data.designers, proposal.designerId)} / {proposal.proposalName}</option>)}
-              </select>
+              {roundProposals.length ? <details className="proposal-picks">
+                <summary>{selected.length ? `已中选 ${selected.length} 个` : "选择中选方案"}</summary>
+                {roundProposals.map((proposal) => <label key={proposal.id}><input type="checkbox" checked={proposal.isSelected} disabled={savingSelection} onChange={(e) => void updateSelected(proposal, e.target.checked)} />{nameOf(data.designers, proposal.designerId)} / {proposal.proposalName}</label>)}
+              </details> : <span>暂无方案</span>}
             </div>
           );
         })}
@@ -649,7 +727,7 @@ function PatentProjectRow({ project, openProject, refresh }: { project: Project;
   );
 }
 
-function ProjectsPage({ data, quickFilter, setQuickFilter, openProject, editProject, newProject, refresh }: {
+function ProjectsPage({ data, year, setSelectedYear, quickFilter, setQuickFilter, openProject, editProject, newProject, refresh }: ReportYearProps & {
   data: Bootstrap;
   quickFilter: string;
   setQuickFilter: (value: string) => void;
@@ -658,12 +736,13 @@ function ProjectsPage({ data, quickFilter, setQuickFilter, openProject, editProj
   newProject: () => void;
   refresh: () => Promise<void>;
 }) {
+  const filters = useProjectColumnFilters(data);
   const years = Array.from(new Set(data.projects.map((project) => getProjectStatsDate(project).getFullYear()))).sort((a, b) => b - a);
   const currentYear = new Date().getFullYear();
-  const [selectedYear, setSelectedYear] = useState(years.includes(currentYear) ? currentYear : years[0] || currentYear);
+  const selectedYear = year !== null && years.includes(year) ? year : years.includes(currentYear) ? currentYear : years[0] || currentYear;
   const [selectedQuarter, setSelectedQuarter] = useState<"ALL" | "Q1" | "Q2" | "Q3" | "Q4">("ALL");
   const quarterIndex = selectedQuarter === "ALL" ? null : Number(selectedQuarter.slice(1));
-  const yearProjects = data.projects.filter((project) => getProjectStatsDate(project).getFullYear() === selectedYear);
+  const yearProjects = filters.projects.filter((project) => getProjectStatsDate(project).getFullYear() === selectedYear);
   const scopedProjects = yearProjects.filter((project) => {
     if (!quarterIndex) return true;
     return Math.floor(getProjectStatsDate(project).getMonth() / 3) + 1 === quarterIndex;
@@ -694,13 +773,12 @@ function ProjectsPage({ data, quickFilter, setQuickFilter, openProject, editProj
     ["未开始", scopedProjects.filter((item) => item.status === "NOT_STARTED").length],
     ["进行中", scopedProjects.filter((item) => item.status === "IN_PROGRESS").length],
     ["跟进", scopedProjects.filter((item) => item.status === "WAITING_ALIGNMENT").length],
-    ["待反馈", scopedProjects.filter((item) => item.status === "WAITING_FEEDBACK").length],
     ["本周交付", scopedProjects.filter((item) => item.deliveryDate && week.includes(toISODate(item.deliveryDate))).length],
     ["已完成", scopedProjects.filter((item) => item.status === "COMPLETED").length],
     ["已延期", scopedProjects.filter((item) => item.status === "DELAYED").length],
     ["已暂停", scopedProjects.filter((item) => item.status === "PAUSED").length]
   ];
-  const quick = ["全部", "未开始", "设计中", "跟进", "待反馈", "已延期", "已暂停", "已完成"];
+  const quick = ["全部", "未开始", "设计中", "跟进", "已延期", "已暂停", "已完成"];
   return (
     <>
       <section className="page-head"><div><span className="eyebrow">PROJECTS ( OVERVIEW )</span><h1>项目汇总</h1></div><button className="primary" onClick={newProject}>新建项目</button></section>
@@ -711,6 +789,7 @@ function ProjectsPage({ data, quickFilter, setQuickFilter, openProject, editProj
           {quarterCounts.map((item) => <button key={item.quarter} type="button" className={selectedQuarter === item.quarter ? "active" : ""} onClick={() => setSelectedQuarter(item.quarter)}>{item.quarter} <b>{item.count}</b></button>)}
         </div>
       </section>
+      {filters.controls}
       <section className="stats-grid">{statItems.map(([label, value]) => <button className={`stat-card ${statusToneClass(String(label))}`} key={label} onClick={() => setQuickFilter(statFilterTarget(String(label)))}><span>{label}</span><strong>{value}</strong></button>)}</section>
       <section className="filter-bar"><div className="segmented">{quick.map((item) => <button key={item} className={`${quickFilter === item ? "active" : ""} ${statusToneClass(item)}`} onClick={() => setQuickFilter(item)}>{item}</button>)}</div></section>
       <section className="panel">
@@ -729,7 +808,7 @@ function ProjectsPage({ data, quickFilter, setQuickFilter, openProject, editProj
 function ProjectRow({ data, project, openProject, editProject, refresh }: { data: Bootstrap; project: Project; openProject: (id: string) => void; editProject: (id: string) => void; refresh: () => Promise<void> }) {
   return (
     <tr>
-      <td><button className="link" onClick={() => openProject(project.id)}>{project.name}</button></td>
+      <td><button className="link" onClick={() => openProject(project.id)}>{project.name}</button>{project.isPreResearch && <small className="research-label">预研</small>}</td>
       <td><span className="level">[{project.level}]</span></td>
       <td><span className="level">R{project.currentRoundIndex || 1} / {Math.max(project.rounds?.length || 1, project.currentRoundIndex || 1)}</span></td>
       <td>{divisionLabels[project.division]}</td>
@@ -845,6 +924,8 @@ function RemindersPage({ data, refresh }: { data: Bootstrap; refresh: () => Prom
 function ProjectDetail({ data, project, refresh }: { data: Bootstrap; project: Project; refresh: () => Promise<void> }) {
   const [showRoundForm, setShowRoundForm] = useState(false);
   const [editingRoundIndex, setEditingRoundIndex] = useState<number | null>(null);
+  const [savingStatus, setSavingStatus] = useState(false);
+  const [statusError, setStatusError] = useState("");
   const firstRound = project.rounds[0];
   const currentRound = project.rounds.find((round) => round.roundIndex === project.currentRoundIndex) || project.rounds[project.rounds.length - 1];
   const editingRound = editingRoundIndex ? project.rounds.find((round) => round.roundIndex === editingRoundIndex) : undefined;
@@ -853,6 +934,21 @@ function ProjectDetail({ data, project, refresh }: { data: Bootstrap; project: P
   const delayedDays = calculateProjectDelayedDays(project);
   const feedbackStart = project.status === "WAITING_FEEDBACK" ? project.scheduleStoppedAt || currentRound?.submittedAt || currentFeedback?.submittedAt : currentFeedback?.submittedAt;
   const waitingDays = feedbackStart ? Math.max(0, calendarDiffDays(feedbackStart, new Date())) : 0;
+  async function changeStatus(status: string) {
+    setSavingStatus(true);
+    setStatusError("");
+    try {
+      const response = await fetch(`/api/projects/${project.id}/status`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status }) });
+      if (!response.ok) throw new Error();
+      const saved = await response.json();
+      if (saved?.id !== project.id || (status === "COMPLETED" && saved.status !== status)) throw new Error();
+      await refresh();
+    } catch {
+      setStatusError("未能确认项目状态，请刷新后核对。");
+    } finally {
+      setSavingStatus(false);
+    }
+  }
   const submitFeedback = async () => {
     await fetch(`/api/projects/${project.id}/feedback`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ notes: "已提交，等待需求方反馈。" }) });
     await refresh();
@@ -866,7 +962,7 @@ function ProjectDetail({ data, project, refresh }: { data: Bootstrap; project: P
       await refresh();
     }
   };
-  return <><section className="page-head"><div><span className="eyebrow">PROJECT ( DETAIL )</span><h1>[{project.level}] {project.name}</h1></div><div className="head-actions"><button className="primary" onClick={() => { setShowRoundForm(!showRoundForm); setEditingRoundIndex(null); }}>开启下一轮</button><button className="danger-action" onClick={() => deleteProject(project.id, refresh)}>删除项目</button></div></section>{project.isUnscheduled && <section className="notice">该项目尚未完成安排，请补充设计师和开始时间。</section>}{showRoundForm && <RoundForm data={data} project={project} refresh={refresh} onDone={() => setShowRoundForm(false)} />}{editingRound && <RoundForm data={data} project={project} round={editingRound} refresh={refresh} onDone={() => setEditingRoundIndex(null)} />}<section className="round-summary"><div><span>当前轮次</span><strong>R{project.currentRoundIndex || 1}</strong></div><div><span>首次开始</span><strong>{formatDate(firstRound?.startDate || project.startDate)}</strong></div><div><span>当前交付</span><strong>{formatDate(currentRound?.deliveryDate || project.deliveryDate)}</strong></div><div><span>总体延期</span><strong>{delayedDays} 天</strong></div><div><span>反馈等待</span><strong>{waitingDays} 天</strong></div></section><section className="detail-layout"><div className="panel"><div className="panel-title"><span>ROUND TIMELINE</span><b>{project.rounds.length}</b></div><div className="round-list">{displayRounds.map((round) => <article className={`round-card ${round.roundIndex === project.currentRoundIndex ? "active" : ""}`} key={round.id}><div className="round-card-head"><strong>R{round.roundIndex} · [{round.level}]</strong><div className="round-head-actions">{round.roundIndex === project.currentRoundIndex ? badge(project.status) : null}<button className="ghost tiny" onClick={() => { setEditingRoundIndex(round.roundIndex); setShowRoundForm(false); }}>编辑本轮</button><button className="danger-action tiny" disabled={project.rounds.length <= 1} onClick={() => deleteRound(round.roundIndex)}>删除本轮</button></div></div><div className="round-meta"><span>开始 {formatDate(round.startDate)}</span><span>对齐 {formatDate(round.alignmentDate)}</span><span>交付 {formatDate(round.deliveryDate)}</span><span>设计师 {namesOf(data.designers, round.designerIds)}</span></div><div className="timeline compact-timeline">{project.scheduleItems.filter((item) => item.roundIndex === round.roundIndex).map((item) => <div className={`timeline-node ${item.isAlignmentNode ? "align" : ""} ${item.isDeliveryNode ? "delivery" : ""}`} key={item.id}><div className="node-index">R{round.roundIndex} D{String(item.workdayIndex).padStart(2, "0")}</div><div><strong>{timelineStageLabel(item)}</strong><span>{formatDate(item.date)} {weekdays[new Date(item.date).getDay()]}</span></div><div className="node-tags">{item.isAlignmentNode && <em>ALIGN</em>}{item.isDeliveryNode && <em>DELIVERY</em>}</div></div>)}</div></article>)}</div></div><aside className="panel meta-panel"><div className="panel-title"><span>BASIC INFO</span><select className={`status-picker badge-${project.status}`} value={project.status} onChange={async (event) => setStatus(project.id, event.target.value, refresh)}>{Object.entries(statusLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></div>{meta("事业部", divisionLabels[project.division])}{meta("需求方", requestTypeLabels[project.requestType])}{meta("设计负责人", nameOf(data.designers, project.designOwnerId))}{meta("当前设计师", namesOf(data.designers, project.designerIds))}{meta("项目首次开始", formatDate(firstRound?.startDate || project.startDate))}{meta("当前中途对齐", formatDate(currentRound?.alignmentDate || project.alignmentDate))}{meta("当前交付", formatDate(currentRound?.deliveryDate || project.deliveryDate))}{meta("项目提醒", project.allowReminder ? "提醒" : "不提醒")}<div className="feedback-list"><strong>反馈记录</strong>{project.feedbackEvents.length ? project.feedbackEvents.map((event) => <span key={event.id}>R{event.roundIndex} 提交：{formatDate(event.submittedAt)} · 反馈：{formatDate(event.feedbackReceivedAt)}</span>) : <span>暂无反馈等待记录</span>}</div><ProjectProposalPanel data={data} project={project} refresh={refresh} /><ProjectNotesEditor project={project} refresh={refresh} /></aside></section></>;
+  return <><section className="page-head"><div><span className="eyebrow">PROJECT ( DETAIL )</span><h1>[{project.level}] {project.name}</h1></div><div className="head-actions"><button className="primary" onClick={() => { setShowRoundForm(!showRoundForm); setEditingRoundIndex(null); }}>开启下一轮</button><button className="danger-action" onClick={() => deleteProject(project.id, refresh)}>删除项目</button></div></section>{project.isUnscheduled && <section className="notice">该项目尚未完成安排，请补充设计师和开始时间。</section>}{showRoundForm && <RoundForm data={data} project={project} refresh={refresh} onDone={() => setShowRoundForm(false)} />}{editingRound && <RoundForm data={data} project={project} round={editingRound} refresh={refresh} onDone={() => setEditingRoundIndex(null)} />}<section className="round-summary"><div><span>当前轮次</span><strong>R{project.currentRoundIndex || 1}</strong></div><div><span>首次开始</span><strong>{formatDate(firstRound?.startDate || project.startDate)}</strong></div><div><span>当前交付</span><strong>{formatDate(currentRound?.deliveryDate || project.deliveryDate)}</strong></div><div><span>总体延期</span><strong>{delayedDays} 天</strong></div><div><span>反馈等待</span><strong>{waitingDays} 天</strong></div></section><section className="detail-layout"><div className="panel"><div className="panel-title"><span>ROUND TIMELINE</span><b>{project.rounds.length}</b></div><div className="round-list">{displayRounds.map((round) => <article className={`round-card ${round.roundIndex === project.currentRoundIndex ? "active" : ""}`} key={round.id}><div className="round-card-head"><strong>R{round.roundIndex} · [{round.level}]</strong><div className="round-head-actions">{round.roundIndex === project.currentRoundIndex ? badge(project.status) : null}<button className="ghost tiny" onClick={() => { setEditingRoundIndex(round.roundIndex); setShowRoundForm(false); }}>编辑本轮</button><button className="danger-action tiny" disabled={project.rounds.length <= 1} onClick={() => deleteRound(round.roundIndex)}>删除本轮</button></div></div><div className="round-meta"><span>开始 {formatDate(round.startDate)}</span><span>对齐 {formatDate(round.alignmentDate)}</span><span>交付 {formatDate(round.deliveryDate)}</span><span>设计师 {namesOf(data.designers, round.designerIds)}</span></div><div className="timeline compact-timeline">{project.scheduleItems.filter((item) => item.roundIndex === round.roundIndex).map((item) => <div className={`timeline-node ${item.isAlignmentNode ? "align" : ""} ${item.isDeliveryNode ? "delivery" : ""}`} key={item.id}><div className="node-index">R{round.roundIndex} D{String(item.workdayIndex).padStart(2, "0")}</div><div><strong>{timelineStageLabel(item)}</strong><span>{formatDate(item.date)} {weekdays[new Date(item.date).getDay()]}</span></div><div className="node-tags">{item.isAlignmentNode && <em>ALIGN</em>}{item.isDeliveryNode && <em>DELIVERY</em>}</div></div>)}</div></article>)}</div></div><aside className="panel meta-panel"><div className="panel-title"><span>BASIC INFO</span><select className={`status-picker badge-${project.status}`} value={project.status} disabled={savingStatus} onChange={(event) => void changeStatus(event.target.value)}><StatusOptions current={project.status} /></select></div>{statusError && <span role="alert">{statusError}</span>}{meta("事业部", divisionLabels[project.division])}{meta("需求方", requestTypeLabels[project.requestType])}{meta("设计负责人", nameOf(data.designers, project.designOwnerId))}{meta("当前设计师", namesOf(data.designers, project.designerIds))}{meta("项目首次开始", formatDate(firstRound?.startDate || project.startDate))}{meta("当前中途对齐", formatDate(currentRound?.alignmentDate || project.alignmentDate))}{meta("当前交付", formatDate(currentRound?.deliveryDate || project.deliveryDate))}{meta("项目提醒", project.allowReminder ? "提醒" : "不提醒")}<div className="feedback-list"><strong>反馈记录</strong>{project.feedbackEvents.length ? project.feedbackEvents.map((event) => <span key={event.id}>R{event.roundIndex} 提交：{formatDate(event.submittedAt)} · 反馈：{formatDate(event.feedbackReceivedAt)}</span>) : <span>暂无反馈等待记录</span>}</div><ProjectProposalPanel data={data} project={project} refresh={refresh} /><ProjectNotesEditor project={project} refresh={refresh} /></aside></section></>;
 }
 
 function ProjectProposalPanel({ data, project, refresh }: { data: Bootstrap; project: Project; refresh: () => Promise<void> }) {
@@ -957,14 +1053,14 @@ function RoundForm({ data, project, round, refresh, onDone }: { data: Bootstrap;
   const roundIndex = round?.roundIndex ?? (project.currentRoundIndex || 1) + 1;
   const [form, setForm] = useState({
     level: round?.level ?? "D" as Project["level"],
-    status: round?.status ?? "IN_PROGRESS" as keyof typeof statusLabels,
+    status: round?.roundIndex === project.currentRoundIndex ? project.status : round?.status ?? "IN_PROGRESS",
     designerIds: round?.designerIds ?? project.designerIds,
     startDate: round?.startDate ? toISODate(round.startDate) : toISODate(new Date()),
     targetDeliveryDate: round?.targetDeliveryDate ? toISODate(round.targetDeliveryDate) : "",
     allowReminder: round?.allowReminder ?? project.allowReminder,
     notes: round?.notes ?? ""
   });
-  return <section className="panel next-round-panel"><div className="panel-title"><span>{isEditing ? "EDIT ROUND" : "NEXT ROUND"}</span><b>R{roundIndex}</b></div><label className="field switch-field"><span>本轮提醒</span><label><input type="checkbox" checked={form.allowReminder} onChange={(event) => setForm({ ...form, allowReminder: event.target.checked })} /> 发送本轮开始与节点提醒</label></label>{!form.allowReminder && <div className="notice">本轮提醒已关闭，本轮不会发送企业微信提醒。</div>}<div className="form-grid"><Select label="本轮等级" value={form.level} onChange={(level) => setForm({ ...form, level })} options={["A", "B", "C", "D"]} /><Select label="本轮状态" value={form.status} onChange={(status) => setForm({ ...form, status })} options={Object.keys(statusLabels)} labels={statusLabels} /><label className="field"><span>本轮开始时间</span><input type="date" value={form.startDate} onChange={(event) => setForm({ ...form, startDate: event.target.value })} /></label><label className="field"><span>本轮目标交付</span><input type="date" value={form.targetDeliveryDate} onChange={(event) => setForm({ ...form, targetDeliveryDate: event.target.value })} /></label></div><label className="field"><span>本轮设计师（最多 4 人）</span><div className="check-grid">{designers.map((item) => <label key={item.id}><input type="checkbox" checked={form.designerIds.includes(item.id)} onChange={(event) => setForm({ ...form, designerIds: event.target.checked ? [...form.designerIds, item.id].slice(0, 4) : form.designerIds.filter((id) => id !== item.id) })} />{item.name}</label>)}</div></label><label className="field"><span>本轮备注</span><textarea value={form.notes} onChange={(event) => setForm({ ...form, notes: event.target.value })} /></label><div className="form-actions"><button className="ghost" type="button" onClick={onDone}>取消</button><button className="primary" onClick={async () => { const response = await fetch(isEditing ? `/api/projects/${project.id}/rounds/${roundIndex}` : `/api/projects/${project.id}/rounds`, { method: isEditing ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(form) }); if (response.ok) { await refresh(); onDone(); } }}>{isEditing ? "保存本轮修改" : "生成下一轮排期"}</button></div></section>;
+  return <section className="panel next-round-panel"><div className="panel-title"><span>{isEditing ? "EDIT ROUND" : "NEXT ROUND"}</span><b>R{roundIndex}</b></div><label className="field switch-field"><span>本轮提醒</span><label><input type="checkbox" checked={form.allowReminder} onChange={(event) => setForm({ ...form, allowReminder: event.target.checked })} /> 发送本轮开始与节点提醒</label></label>{!form.allowReminder && <div className="notice">本轮提醒已关闭，本轮不会发送企业微信提醒。</div>}<div className="form-grid"><Select label="本轮等级" value={form.level} onChange={(level) => setForm({ ...form, level })} options={["A", "B", "C", "D"]} /><StatusField label="本轮状态" value={form.status} onChange={(status) => setForm({ ...form, status })} /><label className="field"><span>本轮开始时间</span><input type="date" value={form.startDate} onChange={(event) => setForm({ ...form, startDate: event.target.value })} /></label><label className="field"><span>本轮目标交付</span><input type="date" value={form.targetDeliveryDate} onChange={(event) => setForm({ ...form, targetDeliveryDate: event.target.value })} /></label></div><label className="field"><span>本轮设计师（最多 4 人）</span><div className="check-grid">{designers.map((item) => <label key={item.id}><input type="checkbox" checked={form.designerIds.includes(item.id)} onChange={(event) => setForm({ ...form, designerIds: event.target.checked ? [...form.designerIds, item.id].slice(0, 4) : form.designerIds.filter((id) => id !== item.id) })} />{item.name}</label>)}</div></label><label className="field"><span>本轮备注</span><textarea value={form.notes} onChange={(event) => setForm({ ...form, notes: event.target.value })} /></label><div className="form-actions"><button className="ghost" type="button" onClick={onDone}>取消</button><button className="primary" onClick={async () => { const response = await fetch(isEditing ? `/api/projects/${project.id}/rounds/${roundIndex}` : `/api/projects/${project.id}/rounds`, { method: isEditing ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(form) }); if (response.ok) { await refresh(); onDone(); } }}>{isEditing ? "保存本轮修改" : "生成下一轮排期"}</button></div></section>;
 }
 
 function ProjectForm({ data, project, refresh, openProject }: { data: Bootstrap; project?: Project; refresh: () => Promise<void>; openProject: (id: string) => void }) {
@@ -977,7 +1073,7 @@ function ProjectForm({ data, project, refresh, openProject }: { data: Bootstrap;
   const plannedWorkdays = targetWindowWorkdays > 0 ? targetWindowWorkdays : defaultWorkdays;
   const scheduleMode = targetWindowWorkdays > 0 && targetWindowWorkdays !== defaultWorkdays ? `已按目标交付重排：默认 ${defaultWorkdays} 天` : "使用项目等级默认周期";
   const alignPreviewDay = formLevel === "D" || plannedWorkdays < 2 ? null : Math.min(3, plannedWorkdays - 1);
-  return <><section className="page-head"><div><span className="eyebrow">PROJECT ( {project ? "EDIT" : "CREATE"} )</span><h1>{project ? "编辑项目" : "新建项目"}</h1></div></section><section className="form-layout"><form className="panel form-panel" onSubmit={async (event) => { event.preventDefault(); const response = await fetch(project ? `/api/projects/${project.id}` : "/api/projects", { method: project ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(form) }); const saved = await response.json(); await refresh(); openProject(saved.id); }}><label className="field"><span>项目名称</span><input required value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} /></label><div className="form-grid"><Select label="项目等级" value={form.level} onChange={(level) => setForm({ ...form, level })} options={["A", "B", "C", "D"]} /><Select label="事业部" value={form.division} onChange={(division) => setForm({ ...form, division })} options={Object.keys(divisionLabels)} labels={divisionLabels} /><Select label="需求方" value={form.requestType} onChange={(requestType) => setForm({ ...form, requestType })} options={Object.keys(requestTypeLabels)} labels={requestTypeLabels} /><Select label="项目状态" value={form.status} onChange={(status) => setForm({ ...form, status })} options={Object.keys(statusLabels)} labels={statusLabels} /></div><label className="field"><span>设计负责人</span><select value={form.designOwnerId || ""} onChange={(event) => setForm({ ...form, designOwnerId: event.target.value })}>{owners.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select></label><label className="field"><span>设计师（最多 4 人）</span><div className="check-grid">{designers.map((item) => <label key={item.id}><input type="checkbox" checked={form.designerIds.includes(item.id)} onChange={(event) => setForm({ ...form, designerIds: event.target.checked ? [...form.designerIds, item.id].slice(0, 4) : form.designerIds.filter((id) => id !== item.id) })} />{item.name}</label>)}</div></label><label className="field switch-field"><span>项目提醒</span><label><input type="checkbox" checked={form.allowReminder} onChange={(event) => setForm({ ...form, allowReminder: event.target.checked })} /> 生成项目提醒计划</label></label><div className="form-grid"><label className="field"><span>开始时间</span><input type="date" value={form.startDate || ""} onChange={(event) => setForm({ ...form, startDate: event.target.value })} /></label><label className="field"><span>目标交付时间</span><input type="date" value={form.targetDeliveryDate || ""} onChange={(event) => setForm({ ...form, targetDeliveryDate: event.target.value })} /></label></div><label className="field"><span>项目备注</span><textarea value={form.notes || ""} onChange={(event) => setForm({ ...form, notes: event.target.value })} /></label><div className="form-actions"><button className="primary">保存项目</button></div></form><aside className="panel preview"><div className="panel-title"><span>AUTO SCHEDULE</span><b>[{form.level}]</b></div><div className="preview-hero"><span className="level-big">[{form.level}]</span><strong>{plannedWorkdays} WORKDAYS</strong><p>{alignPreviewDay ? `ALIGN：第 ${alignPreviewDay} 个工作日` : "不强制设置中途对齐"}</p><p>{scheduleMode}</p></div></aside></section></>;
+  return <><section className="page-head"><div><span className="eyebrow">PROJECT ( {project ? "EDIT" : "CREATE"} )</span><h1>{project ? "编辑项目" : "新建项目"}</h1></div></section><section className="form-layout"><form className="panel form-panel" onSubmit={async (event) => { event.preventDefault(); const response = await fetch(project ? `/api/projects/${project.id}` : "/api/projects", { method: project ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(form) }); const saved = await response.json(); await refresh(); openProject(saved.id); }}><label className="field"><span>项目名称</span><input required value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} /></label><div className="form-grid"><Select label="项目等级" value={form.level} onChange={(level) => setForm({ ...form, level })} options={["A", "B", "C", "D"]} /><Select label="事业部" value={form.division} onChange={(division) => setForm({ ...form, division })} options={Object.keys(divisionLabels).filter((key) => key !== "AMAZON" || project?.division === "AMAZON")} labels={divisionLabels} /><Select label="项目类型" value={form.isPreResearch ? "预研项目" : "常规项目"} onChange={(value) => setForm({ ...form, isPreResearch: value === "预研项目" })} options={["常规项目", "预研项目"]} /><Select label="需求方" value={form.requestType} onChange={(requestType) => setForm({ ...form, requestType })} options={Object.keys(requestTypeLabels)} labels={requestTypeLabels} /><StatusField label="项目状态" value={form.status} onChange={(status) => setForm({ ...form, status })} /></div><label className="field"><span>设计负责人</span><select value={form.designOwnerId || ""} onChange={(event) => setForm({ ...form, designOwnerId: event.target.value })}>{owners.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select></label><label className="field"><span>设计师（最多 4 人）</span><div className="check-grid">{designers.map((item) => <label key={item.id}><input type="checkbox" checked={form.designerIds.includes(item.id)} onChange={(event) => setForm({ ...form, designerIds: event.target.checked ? [...form.designerIds, item.id].slice(0, 4) : form.designerIds.filter((id) => id !== item.id) })} />{item.name}</label>)}</div></label><label className="field switch-field"><span>项目提醒</span><label><input type="checkbox" checked={form.allowReminder} onChange={(event) => setForm({ ...form, allowReminder: event.target.checked })} /> 生成项目提醒计划</label></label><div className="form-grid"><label className="field"><span>开始时间</span><input type="date" value={form.startDate || ""} onChange={(event) => setForm({ ...form, startDate: event.target.value })} /></label><label className="field"><span>目标交付时间</span><input type="date" value={form.targetDeliveryDate || ""} onChange={(event) => setForm({ ...form, targetDeliveryDate: event.target.value })} /></label></div><label className="field"><span>项目备注</span><textarea value={form.notes || ""} onChange={(event) => setForm({ ...form, notes: event.target.value })} /></label><div className="form-actions"><button className="primary">保存项目</button></div></form><aside className="panel preview"><div className="panel-title"><span>AUTO SCHEDULE</span><b>[{form.level}]</b></div><div className="preview-hero"><span className="level-big">[{form.level}]</span><strong>{plannedWorkdays} WORKDAYS</strong><p>{alignPreviewDay ? `ALIGN：第 ${alignPreviewDay} 个工作日` : "不强制设置中途对齐"}</p><p>{scheduleMode}</p></div></aside></section></>;
 }
 
 function SettingsPage({ data, refresh }: { data: Bootstrap; refresh: () => Promise<void> }) {
@@ -1037,6 +1133,17 @@ function SettingsPage({ data, refresh }: { data: Bootstrap; refresh: () => Promi
   }
 
   return <><section className="page-head"><div><span className="eyebrow">SETTINGS</span><h1>基础设置</h1></div></section><section className="settings-grid"><form className="panel form-panel" onSubmit={async (event) => { event.preventDefault(); await fetch("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ownerNames, designerNames, wechatWebhookUrl: webhook, reminderTimes }) }); await refresh(); }}><label className="field"><span>企业微信群机器人 Webhook</span><input value={webhook} onChange={(event) => setWebhook(event.target.value)} /></label><div className="form-grid"><label className="field"><span>设计负责人名单（每行一个）</span><textarea value={ownerNames} onChange={(event) => setOwnerNames(event.target.value)} /></label><label className="field"><span>设计师名单（每行一个）</span><textarea value={designerNames} onChange={(event) => setDesignerNames(event.target.value)} /></label></div><label className="field"><span>提醒时间</span><textarea value={reminderTimes} onChange={(event) => setReminderTimes(event.target.value)} /></label><button className="primary">保存设置</button></form><aside className="panel data-transfer-panel"><div className="panel-title"><span>DATA TRANSFER</span><b>JSON</b></div><div className="transfer-copy"><strong>数据备份与迁移</strong><p>导出文件包含项目、轮次、排期、设计师、提醒、方案、专利和基础设置，可在另一台电脑的新系统中导入恢复。</p></div><div className="transfer-actions"><button className="primary" type="button" onClick={exportAllData}>一键导出所有数据</button><button className="ghost" type="button" onClick={() => fileInputRef.current?.click()}>一键导入所有数据</button><input ref={fileInputRef} type="file" accept="application/json,.json" onChange={(event) => importAllData(event.target.files?.[0])} /></div>{transferMessage && <div className="notice">{transferMessage}</div>}</aside></section></>;
+}
+
+type StatusKey = keyof typeof statusLabels;
+
+function StatusOptions({ current }: { current: string }) {
+  return <>{current === "WAITING_FEEDBACK" && <option value={current} hidden disabled>{statusLabels.WAITING_FEEDBACK}（历史）</option>}
+    {Object.entries(statusLabels).filter(([key]) => key !== "WAITING_FEEDBACK").map(([key, label]) => <option value={key} key={key}>{label}</option>)}</>;
+}
+
+function StatusField({ label, value, onChange }: { label: string; value: string; onChange: (status: StatusKey) => void }) {
+  return <label className="field"><span>{label}</span><select value={value} onChange={(event) => onChange(event.target.value as StatusKey)}><StatusOptions current={value} /></select></label>;
 }
 
 function Select({ label, value, onChange, options, labels }: { label: string; value: string; onChange: (value: any) => void; options: string[]; labels?: Record<string, string> }) {
@@ -1160,11 +1267,6 @@ function addWeek(value: string, amount: number) {
   const date = new Date(`${value}T00:00:00`);
   date.setDate(date.getDate() + amount * 7);
   return date;
-}
-
-async function setStatus(id: string, status: string, refresh: () => Promise<void>) {
-  await fetch(`/api/projects/${id}/status`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status }) });
-  await refresh();
 }
 
 async function deleteProject(id: string, refresh: () => Promise<void>) {

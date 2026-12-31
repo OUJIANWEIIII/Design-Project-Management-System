@@ -19,38 +19,65 @@ if (!(Test-Path $NodePath)) {
   $NodePath = $NodeCommand.Source
 }
 
-Write-Host "Checking port 3000..."
-$connections = Get-NetTCPConnection -LocalPort 3000 -ErrorAction SilentlyContinue | Where-Object { $_.State -eq "Listen" }
-foreach ($connection in $connections) {
-  $process = Get-Process -Id $connection.OwningProcess -ErrorAction SilentlyContinue
-  if ($process -and $process.Path -and $process.Path.StartsWith($Root, [StringComparison]::OrdinalIgnoreCase)) {
-    Write-Host "Stopping stale project service PID $($process.Id)"
-    Stop-Process -Id $process.Id -Force
+function Test-SystemReady($TimeoutSec) {
+  try {
+    $response = Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:3000/api/bootstrap" -TimeoutSec $TimeoutSec
+    return $response.StatusCode -eq 200
+  } catch {
+    return $false
   }
 }
 
-Write-Host "Checking database columns..."
-& $NodePath "scripts\add-round-reminder-column.mjs" | Out-Host
-& $NodePath "scripts\add-reminder-dedupe-key.mjs" | Out-Host
+function Start-LocalSystem {
+  Write-Host "Checking port 3000..."
+  $connections = @(Get-NetTCPConnection -LocalPort 3000 -State Listen -ErrorAction SilentlyContinue)
+  $serverPath = Join-Path $Root "node_modules\next\dist\server\lib\start-server.js"
+  $serviceIds = @($connections | Select-Object -ExpandProperty OwningProcess -Unique)
+  foreach ($serviceId in $serviceIds) {
+    $process = Get-CimInstance Win32_Process -Filter "ProcessId = $serviceId"
+    if ($process -and ($process.Name -ne "node.exe" -or $process.CommandLine -notlike "*$serverPath*")) {
+      throw "Port 3000 is in use by a different service (PID $serviceId)."
+    }
+  }
+  if ($serviceIds.Count -gt 0 -and (Test-SystemReady 20)) { return }
+  foreach ($serviceId in $serviceIds) {
+    Write-Host "Stopping stale project service PID $serviceId"
+    Stop-Process -Id $serviceId -Force -ErrorAction SilentlyContinue
+  }
 
-Write-Host "Starting system..."
-Start-Process -FilePath $NodePath -ArgumentList ".\node_modules\next\dist\bin\next", "dev", "-H", "127.0.0.1", "-p", "3000" -WorkingDirectory $Root -RedirectStandardOutput $OutLog -RedirectStandardError $ErrLog -WindowStyle Hidden
+  Write-Host "Checking database columns..."
+  & $NodePath "scripts\add-round-reminder-column.mjs" | Out-Host
+  & $NodePath "scripts\add-reminder-dedupe-key.mjs" | Out-Host
 
-Write-Host "Waiting for service..."
-$ready = $false
-for ($i = 0; $i -lt 45; $i++) {
-  Start-Sleep -Seconds 1
-  try {
-    $response = Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:3000/api/bootstrap" -TimeoutSec 3
-    if ($response.StatusCode -eq 200) { $ready = $true; break }
-  } catch {}
-}
+  Write-Host "Starting system..."
+  $server = Start-Process -FilePath $NodePath -ArgumentList ".\node_modules\next\dist\bin\next", "dev", "-H", "127.0.0.1", "-p", "3000" -WorkingDirectory $Root -RedirectStandardOutput $OutLog -RedirectStandardError $ErrLog -WindowStyle Hidden -PassThru
 
-if (!$ready) {
+  Write-Host "Waiting for service..."
+  $timer = [System.Diagnostics.Stopwatch]::StartNew()
+  while (!$server.HasExited -and $timer.Elapsed.TotalSeconds -lt 120) {
+    $remaining = [Math]::Ceiling(120 - $timer.Elapsed.TotalSeconds)
+    if (Test-SystemReady ([Math]::Max(1, [Math]::Min(20, $remaining)))) { return }
+    Start-Sleep -Seconds 2
+  }
   Write-Host "Startup failed or timed out. Recent logs:"
   if (Test-Path $OutLog) { Get-Content $OutLog -Tail 40 | Out-Host }
   if (Test-Path $ErrLog) { Get-Content $ErrLog -Tail 40 | Out-Host }
-  throw "The system did not start within 45 seconds."
+  throw "The system did not become ready. See the startup logs above."
+}
+
+$startupLock = [System.Threading.Mutex]::new($false, "Global\IndustrialDesignOpsStartup3000")
+$hasLock = $false
+try {
+  try {
+    $hasLock = $startupLock.WaitOne([TimeSpan]::FromMinutes(3))
+  } catch [System.Threading.AbandonedMutexException] {
+    $hasLock = $true
+  }
+  if (!$hasLock) { throw "Another system startup is still in progress." }
+  Start-LocalSystem
+} finally {
+  if ($hasLock) { $startupLock.ReleaseMutex() }
+  $startupLock.Dispose()
 }
 
 Write-Host "System is ready: http://127.0.0.1:3000"

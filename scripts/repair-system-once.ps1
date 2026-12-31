@@ -11,7 +11,7 @@ function Write-RepairLog($Message) {
 }
 
 try {
-  $response = Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:3000/api/bootstrap" -TimeoutSec 8
+  $response = Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:3000/api/bootstrap" -TimeoutSec 20
   if ($response.StatusCode -eq 200) {
     Write-RepairLog "healthy"
     exit 0
@@ -24,7 +24,9 @@ try {
   Write-RepairLog "starting repair"
   $StartScript = Join-Path $PSScriptRoot "start-system.ps1"
   $StartLog = Join-Path $LogDir "auto-repair-start-system.log"
-  & $StartScript -NoBrowser *>> $StartLog
+  & $StartScript -NoBrowser *>&1 | ForEach-Object {
+    Add-Content -Encoding UTF8 -Path $StartLog -Value $_
+  }
   Write-RepairLog "repair finished"
 } catch {
   Write-RepairLog "repair failed: $($_.Exception.Message)"

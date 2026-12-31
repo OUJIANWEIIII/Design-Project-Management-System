@@ -12,6 +12,7 @@ model Project {
   name               String
   level              String
   division           String
+  isPreResearch      Boolean               @default(false)
   requestType        String
   status             String                @default("NOT_STARTED")
   designOwnerId      String?

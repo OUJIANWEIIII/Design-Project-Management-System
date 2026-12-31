@@ -646,10 +646,33 @@ nav::before {
   min-width: 112px;
 }
 
+.project-column-filters {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+}
+
+.project-column-filters select {
+  max-width: 100%;
+}
+
+.research-label {
+  margin-inline-start: 6px;
+  color: var(--blue);
+  white-space: nowrap;
+}
+
 .period-bar > div {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.proposal-period-bar {
+  flex-wrap: wrap;
+}
+
+.proposal-period-bar > div:first-child {
+  gap: 8px 16px;
 }
 
 .period-bar button {
@@ -2176,7 +2199,7 @@ form {
   color: var(--text);
 }
 
-.proposal-round-cell input {
+.proposal-round-cell input[type="number"] {
   width: 44px;
   height: 24px;
   padding: 0 4px;
@@ -2198,6 +2221,30 @@ form {
   background: rgba(255, 255, 255, 0.82);
   color: var(--muted);
   font-size: 12px;
+}
+
+.proposal-picks {
+  min-width: 0;
+  font-size: 12px;
+}
+
+.proposal-picks summary {
+  padding: 4px;
+  cursor: pointer;
+  color: var(--blue);
+}
+
+.proposal-picks label {
+  display: flex;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.proposal-picks input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  accent-color: var(--blue);
 }
 
 .proposal-round-cell select:not(:disabled):focus,

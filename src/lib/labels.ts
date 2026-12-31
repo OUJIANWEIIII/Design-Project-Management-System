@@ -12,6 +12,8 @@ export const divisionLabels = {
   REFRIGERATION: "制冷",
   ENVIRONMENT_APPLIANCE: "环电",
   AMAZON: "亚马逊",
+  AMAZON_SHENZHEN: "深圳亚马逊",
+  AMAZON_FOSHAN: "佛山亚马逊",
   OTHER: "其它"
 } as const;
 

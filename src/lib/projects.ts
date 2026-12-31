@@ -21,6 +21,7 @@ export type ProjectInput = {
   name: string;
   level: ProjectLevel;
   division: Division;
+  isPreResearch?: boolean;
   requestType: RequestType;
   status: ProjectStatus;
   designOwnerId?: string | null;
@@ -408,6 +409,7 @@ function projectData(input: ProjectInput): Prisma.ProjectUncheckedCreateInput {
     name: input.name,
     level: input.level,
     division: input.division,
+    isPreResearch: input.isPreResearch,
     requestType: input.requestType,
     status: enriched.status,
     designOwnerId: input.designOwnerId || null,

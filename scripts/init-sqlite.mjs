@@ -30,6 +30,7 @@ const statements = [
     "name" TEXT NOT NULL,
     "level" TEXT NOT NULL,
     "division" TEXT NOT NULL,
+    "isPreResearch" BOOLEAN NOT NULL DEFAULT false,
     "requestType" TEXT NOT NULL,
     "status" TEXT NOT NULL DEFAULT 'NOT_STARTED',
     "designOwnerId" TEXT,
